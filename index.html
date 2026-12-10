@@ -53,7 +53,7 @@
     <div class="drop" id="main-drop">
       <input type="file" accept=".csv,.xlsx,.xls" id="main-file">
       <div class="drop-icon">↑</div>
-      <div class="drop-label"><strong>Upload CSV or Excel</strong> — must have first_name, last_name, address, city, state, zip, ask</div>
+      <div class="drop-label"><strong>Upload CSV or Excel</strong> — must have first_name + last_name (or one full-name column), address, city, state, zip, ask</div>
     </div>
     <div class="file-set hidden" id="main-set">
       <span class="file-name" id="main-name"></span>
@@ -66,7 +66,7 @@
     <div class="drop" id="sup-drop">
       <input type="file" accept=".csv,.xlsx,.xls" id="sup-file" multiple>
       <div class="drop-icon">↑</div>
-      <div class="drop-label"><strong>Upload suppression file(s)</strong> — CSV or Excel, must have first_name, last_name, address, city, state</div>
+      <div class="drop-label"><strong>Upload suppression file(s)</strong> — CSV or Excel, needs first_name + last_name <em>or</em> one full-name column (name, full_name, EnvName…), plus address, city, state</div>
     </div>
     <div id="sup-file-list" style="margin-top:8px;display:flex;flex-direction:column;gap:6px"></div>
   </div>
@@ -213,22 +213,126 @@ function parseFile(file, cb) {
   if (/\.xlsx?$/i.test(file.name)) return parseExcel(file, cb);
   cb(new Error('unsupported file type — use .csv, .xlsx, or .xls'));
 }
-const fileLabel = (file, data, sheet) =>
-  file.name + (sheet ? ' [' + sheet + ']' : '') + ' (' + data.length.toLocaleString() + ' rows)';
+const fileLabel = (file, data, sheet, note) =>
+  file.name + (sheet ? ' [' + sheet + ']' : '') + ' (' + data.length.toLocaleString() + ' rows)' + (note ? ' · ' + note : '');
+
+// ---------- Column standardization ----------
+// Header aliases, compared with all non-alphanumerics stripped ("State/Province" → "stateprovince").
+const HEADER_ALIASES = {
+  first_name: ['firstname','first','fname','givenname'],
+  last_name:  ['lastname','last','lname','surname','familyname'],
+  full_name:  ['fullname','name','envname','envelopename','donorname','contactname','addressee','displayname','salutationname'],
+  address:    ['address','address1','addressline1','street','streetaddress','addr1','addr'],
+  city:       ['city','town'],
+  state:      ['state','stateprovince','st','province','stateabbr'],
+  zip:        ['zip','zippostal','zipcode','zip5','postal','postalcode','postcode']
+};
+const compactHeader = h => String(h).toLowerCase().replace(/[^a-z0-9]/g,'');
+
+// Name-splitting vocab (compared uppercase, periods stripped)
+const NAME_HONORIFICS = new Set(['MR','MRS','MS','MISS','MX','DR','REV','HON','PROF','SEN','REP','JUDGE','SIR','FR']);
+const NAME_SUFFIXES   = new Set(['JR','SR','II','III','IV','MD','PHD','ESQ','DDS','CPA','RN','DVM','MBA','JD']);
+const NAME_PARTICLES  = new Set(['VAN','VON','DER','DEN','DE','DEL','DELA','DELLA','DA','DI','DU','LA','LE','ST','SAINT','DOS','DAS','TEN','TER']);
+const bare = t => t.toUpperCase().replace(/[.,]/g,'');
+
+// One person's name → [{first,last}, ...variants]. Drops honorifics (either end), suffixes, middle initials.
+// "Adriana van Breda" → van Breda · "John C. Harris II" → John Harris · "Margaret Crowley Ms." → Margaret Crowley
+// "Karen Corbett Sanders" → Sanders, plus variant "Corbett Sanders" (could be a two-word surname)
+function parsePerson(str, inheritLast) {
+  let s = String(str||'').trim();
+  // "Last, First M" format (but not "Harris, Jr.")
+  const c = s.indexOf(',');
+  if (c > 0) {
+    const after = s.slice(c+1).trim().split(/\s+/).filter(Boolean);
+    if (after.length && !after.every(t => NAME_SUFFIXES.has(bare(t)) || NAME_HONORIFICS.has(bare(t)))) {
+      s = after.join(' ') + ' ' + s.slice(0,c);
+    }
+  }
+  let t = s.replace(/,/g,' ').split(/\s+/).filter(Boolean);
+  while (t.length && NAME_HONORIFICS.has(bare(t[0]))) t.shift();
+  while (t.length && (NAME_SUFFIXES.has(bare(t[t.length-1])) || NAME_HONORIFICS.has(bare(t[t.length-1])))) t.pop();
+  if (!t.length) return [];
+  if (t.length === 1) return inheritLast ? [{first:t[0], last:inheritLast}] : [{first:'', last:t[0]}];
+  let j = t.length - 1;
+  while (j > 1 && NAME_PARTICLES.has(bare(t[j-1]))) j--;
+  const first = t[0], last = t.slice(j).join(' ');
+  const out = [{first, last}];
+  const middle = t.slice(1, j).filter(w => bare(w).length > 1);
+  if (middle.length) out.push({first, last: middle[middle.length-1] + ' ' + last});
+  return out;
+}
+
+// Full name field → people. Handles couples: "David and Nancy Bieging", "Eleanor & Tom Fina",
+// "Judith Lean and Robert R Meier", "Mr. and Mrs. John Smith".
+function splitFullName(full) {
+  const segs = String(full||'').split(/\s+(?:and|&|\+)\s+/i).map(x => x.trim()).filter(Boolean);
+  if (!segs.length) return [];
+  const lastSeg = parsePerson(segs[segs.length-1]);
+  const sharedLast = lastSeg.length ? lastSeg[0].last : '';
+  const people = [];
+  segs.forEach((seg, i) => {
+    const p = i === segs.length-1 ? lastSeg : parsePerson(seg, sharedLast);
+    if (p.length) people.push(p);
+  });
+  return people; // array of people, each an array of {first,last} variants (first variant = primary)
+}
+
+// Renames aliased headers to canonical names, and fills first_name/last_name from a full-name
+// column when they're missing. expand=true (suppression): one row per person per name variant.
+// expand=false (main list): primary name of the first person only, so the row count is unchanged.
+function standardize(rows, expand) {
+  if (!rows.length) return {rows, note:''};
+  const cols = Object.keys(rows[0]);
+  const rename = {};
+  for (const [canon, aliases] of Object.entries(HEADER_ALIASES)) {
+    if (cols.includes(canon)) continue;
+    const hit = cols.find(c => !rename[c] && aliases.includes(compactHeader(c)));
+    if (hit) rename[hit] = canon;
+  }
+  const notes = [];
+  const renamed = Object.entries(rename).filter(([from,to]) => to !== 'full_name' && compactHeader(from) !== compactHeader(to));
+  if (renamed.length) notes.push(renamed.map(([f,t]) => f + '→' + t).join(', '));
+  const fullCol = Object.keys(rename).find(c => rename[c] === 'full_name') || (cols.includes('full_name') ? 'full_name' : null);
+
+  let splitCount = 0;
+  const out = [];
+  for (const r0 of rows) {
+    const r = {};
+    for (const k in r0) r[rename[k] || k] = r0[k];
+    const hasName = String(r.first_name||r.firstname||'').trim() || String(r.last_name||r.lastname||'').trim();
+    if (!hasName && fullCol && String(r.full_name||'').trim()) {
+      const people = splitFullName(r.full_name);
+      if (people.length) {
+        splitCount++;
+        if (expand) {
+          for (const variants of people) for (const v of variants) out.push({...r, first_name:v.first, last_name:v.last});
+        } else {
+          out.push({...r, first_name:people[0][0].first, last_name:people[0][0].last});
+        }
+        continue;
+      }
+    }
+    out.push(r);
+  }
+  if (splitCount) notes.push('names split from "' + fullCol + '"');
+  return {rows: out, note: notes.join('; ')};
+}
 
 function norm(s) { return (s||'').toString().trim().toUpperCase(); }
+// Names: drop periods/commas/apostrophes, hyphens → space — "O'Neil" == "ONeil", "Smith-Jones" == "Smith Jones"
+function normName(s) { return norm(s).replace(/[.,']/g,'').replace(/-/g,' ').replace(/\s+/g,' ').trim(); }
 // Strip punctuation from address before keying — catches "311 E. Superior St." == "311 E Superior St"
 function normAddr(s) { return norm(s).replace(/\./g,'').replace(/,/g,'').replace(/\s+/g,' ').trim(); }
 function key1(r) { return normAddr(r.address)+'|'+norm(r.city)+'|'+norm(r.state); }
 function key2(r) {
-  const fn = norm(r.first_name||r.firstname||'');
-  const ln = norm(r.last_name||r.lastname||'');
+  const fn = normName(r.first_name||r.firstname||'');
+  const ln = normName(r.last_name||r.lastname||'');
   return fn+'|'+ln+'|'+norm(r.city)+'|'+norm(r.state);
 }
 // key3: name + address (no city/state) — catches same person listed under different city names
 function key3(r) {
-  const fn = norm(r.first_name||r.firstname||'');
-  const ln = norm(r.last_name||r.lastname||'');
+  const fn = normName(r.first_name||r.firstname||'');
+  const ln = normName(r.last_name||r.lastname||'');
   return fn+'|'+ln+'|'+normAddr(r.address);
 }
 // key4: address + zip (no name) — catches duplicate addresses with city label differences
@@ -324,8 +428,10 @@ function process() {
   if(supFiles.length > 0){
     const allSup = supFiles.flat();
     const supK1 = new Set(allSup.map(key1));
-    const supK2 = new Set(allSup.map(key2));
-    const supK3 = new Set(allSup.map(key3));
+    // Name keys only from rows that actually have a first and last name — blank names must not match each other
+    const named = allSup.filter(r => normName(r.first_name||r.firstname) && normName(r.last_name||r.lastname));
+    const supK2 = new Set(named.map(key2));
+    const supK3 = new Set(named.map(key3));
     const supK4 = new Set(allSup.map(key4));
     const before = final.length;
     final = final.filter(r => {
@@ -434,8 +540,9 @@ function wireUpload(inputId, dropVar, setId, nameId) {
     const file = this.files[0];
     parseFile(file,(err,data,sheet)=>{
       if(err){showErr('Could not parse '+file.name+': '+err.message);return;}
-      if(dropVar==='main') mainData=data; else supData=data;
-      document.getElementById(nameId).textContent = fileLabel(file, data, sheet);
+      const std = standardize(data, false);
+      if(dropVar==='main') mainData=std.rows; else supData=std.rows;
+      document.getElementById(nameId).textContent = fileLabel(file, std.rows, sheet, std.note);
       document.getElementById(setId).classList.remove('hidden');
       checkReady();
     });
@@ -465,12 +572,13 @@ document.getElementById('sup-file').addEventListener('change', function(){
         if(++loaded === files.length) this.value = '';
         return;
       }
-      supFiles.push(data);
+      const std = standardize(data, true);
+      supFiles.push(std.rows);
       const list = document.getElementById('sup-file-list');
       const row = document.createElement('div');
       row.className = 'file-set';
       row.dataset.idx = supFiles.length - 1;
-      row.innerHTML = `<span class="file-name">${fileLabel(file, data, sheet)}</span><button class="clear-btn" onclick="removeSup(this)">×</button>`;
+      row.innerHTML = `<span class="file-name">${fileLabel(file, data, sheet, std.note)}</span><button class="clear-btn" onclick="removeSup(this)">×</button>`;
       list.appendChild(row);
       loaded++;
       if(loaded === files.length) this.value = '';
